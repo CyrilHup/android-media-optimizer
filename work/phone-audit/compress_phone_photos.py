@@ -91,7 +91,8 @@ def totals():
     remaining=max(0,state.get('total_candidates',len(queue))-len(values))
     mean=sum(durations)/len(durations) if durations else None
     completions=[datetime.fromisoformat(r['finished_utc']).timestamp() for r in recent
-                 if (r.get('photo_pipeline_active') or r.get('overlapped_phone_pipeline')) and r.get('finished_utc')]
+                 if r.get('photo_pipeline_run')==state.get('pipeline_run')
+                 and r.get('photo_pipeline_run') and r.get('finished_utc')]
     intervals=[b-a for a,b in zip(completions,completions[1:]) if 0<b-a<300]
     overlapping=len(intervals)>=5
     if overlapping:mean=sum(intervals)/len(intervals)
@@ -105,6 +106,7 @@ def remember(row,metrics=None):
     row['policy_version']=POLICY_VERSION
     row['finished_utc']=datetime.now(timezone.utc).isoformat()
     row['photo_pipeline_active']=state.get('pipeline_mode')=='prepare_while_phone_transfer'
+    row['photo_pipeline_run']=state.get('pipeline_run')
     if metrics or timing:
         row['processing_timing']=metrics if isinstance(metrics,dict) else (metrics or timing).snapshot()
         state['last_timing']=row['processing_timing']
@@ -318,7 +320,7 @@ def main():
     old=read_json(OUT/'status.json',default={})
     state={k:old[k] for k in ('inventory_files','outside_queue_formats','exclusion_reasons','excluded_known') if k in old}
     exclusions=read_json(OUT/'queue.json',default={}).get('excluded',[])
-    state.update(state='running',cpu_cores=photo_cores,pipeline_mode='prepare_while_phone_transfer',total_candidates=len(queue),total_original_bytes=sum(r['bytes'] for r in queue),
+    state.update(state='running',pipeline_run=datetime.now(timezone.utc).isoformat(),cpu_cores=photo_cores,pipeline_mode='prepare_while_phone_transfer',total_candidates=len(queue),total_original_bytes=sum(r['bytes'] for r in queue),
                  excluded_known=len(exclusions),exclusion_reasons=dict(Counter(r['reason'] for r in exclusions)),
                  approval_required=False,cpu_reserved_for_photos=True,worker_pid=os.getpid(),phase_percent=0)
     receipts=read_json(OUT/'receipts.json',default={'records':{}})['records']

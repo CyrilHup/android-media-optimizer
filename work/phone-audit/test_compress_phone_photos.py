@@ -407,6 +407,8 @@ class PhotoPipelineTests(unittest.TestCase):
         self.assertEqual(len(receipts),2)
         self.assertEqual(len(applied),2)
         self.assertTrue(all(row['overlapped_phone_pipeline'] for row in receipts.values()))
+        self.assertTrue(all(row['photo_pipeline_run']==status['pipeline_run'] for row in receipts.values()))
+        self.assertEqual(status['throughput']['basis'],'historical_file_times')
 
     def test_pause_finishes_started_transfer_but_does_not_submit_next(self):
         status,receipts,applied=self.exercise_pipeline(pause=True)
