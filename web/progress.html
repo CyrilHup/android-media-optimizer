@@ -9,6 +9,23 @@
 <section class="lanes" aria-label="Travailleurs"><div class="card" id="lane-nvenc-card" hidden><span class="label">NVIDIA</span><strong class="value" id="lane-nvenc-phase">—</strong><p class="filename muted" id="lane-nvenc-path"></p><progress id="lane-nvenc-progress" max="100" aria-label="Progression NVIDIA"></progress><p class="bar-caption" id="lane-nvenc-caption"></p></div><div class="card" id="lane-amf-card" hidden><span class="label">AMD</span><strong class="value" id="lane-amf-phase">—</strong><p class="filename muted" id="lane-amf-path"></p><progress id="lane-amf-progress" max="100" aria-label="Progression AMD"></progress><p class="bar-caption" id="lane-amf-caption"></p></div><div class="card" id="lane-cpu-card" hidden><span class="label">CPU</span><strong class="value" id="lane-cpu-phase">—</strong><p class="filename muted" id="lane-cpu-path"></p><progress id="lane-cpu-progress" max="100" aria-label="Progression CPU"></progress><p class="bar-caption" id="lane-cpu-caption"></p></div></section><section id="photos-card" hidden aria-label="Photos CPU"><div class="toolbar"><strong class="section-title">Photos · CPU</strong><span class="muted" id="photos-status"></span></div>
 <section class="metrics" style="margin-top:10px"><div class="card"><span class="label">Récupérés</span><strong class="value" id="photo-saved">0 Go</strong></div><div class="card"><span class="label">Candidates / inventoriées</span><strong class="value" id="photo-candidates">—</strong></div><div class="card"><span class="label">Photos modifiées</span><strong class="value" id="photo-replaced">0</strong></div><div class="card"><span class="label">Restantes</span><strong class="value" id="photo-remaining">—</strong></div></section>
 <section class="overall" style="margin-top:12px" aria-label="Progression globale des photos"><progress id="photo-overall-progress" max="100" value="0" aria-label="Volume photo traité"></progress><p class="bar-caption" id="photo-overall-caption"></p></section><div class="card photo-worker"><span class="label" id="photo-phase-label">CPU · WebP / JPEG HDR</span><strong class="value" id="photos-summary"></strong><progress id="photo-phase-progress" max="100" value="0" aria-label="Étape photo active"></progress><p class="bar-caption" id="photo-phase-caption"></p><p class="bar-caption" id="photos-coverage"></p><p class="bar-caption" id="photos-results"></p><details style="margin-top:8px"><summary>Temps et motifs de conservation</summary><p class="bar-caption" id="photo-timing-caption"></p><p class="bar-caption" id="photo-last-timing"></p><p class="bar-caption" id="photo-replacement-parts"></p><p class="bar-caption" id="photo-kept-reasons"></p></details></div></section><div hidden aria-hidden="true"><span id="photo-pilot-label"></span><span id="photo-prepared"></span><span id="photo-excluded"></span><progress id="photos-progress" max="100"></progress><span id="current"></span><span id="feed-status"></span><span id="file-eta"></span><span id="file-eta-note"></span><span id="parallel-mode"></span><span id="phase"></span><span id="phase-caption"></span><span id="phase-card"></span><span id="phase-eta"></span><span id="phase-progress"></span><span id="phone-transfer-caption"></span><span id="phone-transfer-card"></span><span id="phone-transfer-path"></span><span id="phone-transfer-progress"></span><span id="prefetch-caption"></span><span id="prefetch-card"></span><span id="prefetch-path"></span><span id="prefetch-progress"></span><span id="processed"></span><span id="skip-reasons"></span><span id="updated"></span><span id="worker-state"></span></div></main>
+  <section class="card" style="max-width:1100px;margin:12px auto" id="photo-transfer-card" hidden aria-label="Transfert photo indépendant">
+    <span class="label">Photo · transfert et galerie en parallèle</span>
+    <strong class="value" id="photo-transfer-path"></strong>
+    <progress id="photo-transfer-progress" max="100" aria-label="Transfert photo en arrière-plan"></progress>
+    <p class="bar-caption" id="photo-transfer-caption"></p>
+  </section>
+  <section class="card" style="max-width:1100px;margin:12px auto" aria-label="Affectation des ressources">
+    <details><summary>Affectation CPU / GPU</summary>
+      <p class="bar-caption">Changement au prochain point sûr, puis reprise automatique. WebP et JPEG HDR utilisent le CPU ; les GPU accélèrent les vidéos.</p>
+      <div class="toolbar">
+        <label>NVIDIA <select id="resource-nvenc" data-resource="nvenc"><option value="videos">Vidéos</option><option value="off">Pause</option><option disabled>Photos — encodeur indisponible</option></select></label>
+        <label>AMD <select id="resource-amf" data-resource="amf"><option value="videos">Vidéos</option><option value="off">Pause</option><option disabled>Photos — encodeur indisponible</option></select></label>
+        <label>CPU <select id="resource-cpu" data-resource="cpu"><option value="photos">Photos</option><option value="videos">Vidéos · x265 / Dolby Vision</option><option value="both">Photos + vidéos</option><option value="off">Pause</option></select></label>
+        <button data-action="resources">Appliquer et reprendre</button>
+      </div><p class="bar-caption" id="resource-status"></p>
+    </details>
+  </section>
   <script>
     "use strict";
     const el = (id) => document.getElementById(id);
@@ -17,6 +34,7 @@
     let actionMessage = "Les commandes deviennent disponibles lorsque le service répond.";
     let actionFailed = false;
     let polling = false;
+    let resourceDirty = false;
 
     const number = (value) => {
       if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -79,8 +97,10 @@
         : worker.phone_transfer;
       for (const key of ["nvenc", "amf", "cpu"]) {
         const lane = workers.find(item => item.lane === key);
-        el("lane-" + key + "-card").hidden = !lane;
-        if (!lane) continue;
+        const assignments = data.api && data.api.resources;
+        const enabled = !assignments || (key === "cpu" ? ["videos","both"].includes(assignments.cpu) : assignments[key] === "videos");
+        el("lane-" + key + "-card").hidden = !lane || !enabled;
+        if (!lane || !enabled) continue;
         const progress = el("lane-" + key + "-progress");
         const percent = number(lane.phase_progress_percent);
         const active = lane.status === "running" || lane.status === "waiting_for_phone";
@@ -349,7 +369,7 @@
 
       const errors = [];
       if (api && api.error) errors.push("Service : " + String(api.error));
-      if (worker.error) errors.push("Travailleur : " + String(worker.error));
+      if (worker.error && (!api || api.video_worker_enabled !== false)) errors.push("Travailleur : " + String(worker.error));
       const serviceError = el("service-error");
       serviceError.hidden = errors.length === 0;
       serviceError.textContent = errors.join(" · ");
@@ -366,12 +386,24 @@
 
     function drawPhotos() {
       const photo = data.photos || {records:[]};
+      const transfer = data.photoPlan && data.photoPlan.photo_transfer;
+      el("photo-transfer-card").hidden = !transfer;
+      if (transfer) {
+        el("photo-transfer-path").textContent = transfer.phone_path.split("/").pop();
+        el("photo-transfer-progress").removeAttribute("value");
+        const metrics=transfer.timing || {};
+        const labels={phone_lock_wait:"Attente du créneau téléphone",phone_transaction:"Transfert et indexation",wifi_wait:"Attente Wi-Fi",connection:"Connexion"};
+        el("photo-transfer-caption").textContent = (labels[metrics.active_stage] || transfer.status)
+          + " · " + fmtDuration(metrics.wall_seconds || 0) + " écoulées"
+          + (transfer.error ? " · " + transfer.error : "");
+      }
       el("photos-card").hidden = !data.photos && !data.photoPlan;
       if (!data.photos && !data.photoPlan) return;
       const plan = data.photoPlan;
       if (plan) {
         const labels = {running:"En cours · CPU",waiting_for_phone:"Connexion au téléphone en attente",paused:"En pause",stopped:"Arrêté",complete:"Terminé",preparing:"Préparation locale",awaiting_approval:"En attente du feu vert",awaiting_gallery_review:"Pilote à vérifier dans les galeries",attention_required:"Attention requise",publishing_pilot:"Transfert du pilote · originaux conservés"};
         el("photos-status").textContent = labels[plan.state] || plan.state;
+        if (plan.state === "running" && plan.cpu_cores) el("photos-status").textContent += " · " + plan.cpu_cores + " cœurs";
         el("photo-saved").textContent = plan.saved_bytes && plan.saved_bytes < 1_000_000_000 ? (plan.saved_bytes / 1_000_000).toLocaleString("fr-CA",{maximumFractionDigits:2}) + " Mo" : fmtBytes(plan.saved_bytes || 0);
         el("photo-candidates").textContent = fmtCount(plan.total_candidates) + " / " + fmtCount(plan.inventory_files || 10509);
         const formats = plan.outside_queue_formats || {};
@@ -390,6 +422,14 @@
         const photoPercent = totalBytes ? Math.min(100,100*doneBytes/totalBytes) : 0;
         el("photo-overall-progress").value = photoPercent;
         el("photo-overall-caption").textContent = photoPercent.toLocaleString("fr-CA",{maximumFractionDigits:1}) + "% · " + fmtBytes(doneBytes) + " / " + fmtBytes(totalBytes) + " traités" + (["awaiting_approval","awaiting_gallery_review"].includes(plan.state) ? " · lot photo non démarré" : "");
+        const speed=plan.throughput;
+        if (plan.pipeline_mode && (!speed || speed.basis !== "photo_pipeline_intervals")) {
+          el("photo-overall-caption").textContent += " · chevauchement actif, cadence en calibration";
+        } else if (speed && speed.samples >= 5 && speed.remaining_seconds != null && plan.state !== "complete") {
+          el("photo-overall-caption").textContent += " · cadence récente : " + speed.seconds_per_file.toLocaleString("fr-CA")
+            + " s/photo · reste ≈ " + fmtDuration(speed.remaining_seconds*.5) + " à " + fmtDuration(speed.remaining_seconds*2)
+            + (speed.excludes_wifi_wait ? " (hors coupures Wi-Fi)" : " (cadence observée, estimation variable)");
+        }
         el("photos-summary").textContent = plan.state === "awaiting_approval" ? "Pilote prêt · aucun transfert photo lancé" : plan.state === "awaiting_gallery_review" ? fmtCount(plan.published_pilot) + " copies de test sur le téléphone · vérifier la vue chronologique" : (plan.error || plan.current_file || (plan.state === "complete" ? "Toutes les candidates ont été traitées" : "En attente du prochain fichier"));
         el("photo-phase-label").textContent = plan.phase || "CPU · WebP / JPEG HDR";
         el("photo-phase-progress").value = plan.phase_percent || 0;
@@ -403,7 +443,7 @@
         const replacementLabels = {upload:"Envoi",gallery_snapshot:"Fichier + entrée galerie",file_snapshot:"Fichier",gallery:"Index",scan:"Scan",read:"Lectures de fichiers",mutation:"Renommages / nettoyage"};
         el("photo-replacement-parts").textContent = replacementMetrics && replacementMetrics.transaction_operations ? "Détail du remplacement — " + Object.entries(replacementMetrics.transaction_operations).map(([k,v])=>(replacementLabels[k] || k)+" : "+v.seconds.toLocaleString("fr-CA",{maximumFractionDigits:1})+" s").join(" · ") : "";
 
-        const reasons = {gain_below_10_percent:"gain inférieur à 10 %",numeric_quality_below_38db:"qualité insuffisante après les essais",existing_destination:"destination déjà présente",original_changed_since_inventory:"original modifié depuis l’inventaire",original_absent:"original absent",source_gallery_index_incomplete:"index source incomplet"};
+        const reasons = {gain_below_10_percent:"gain inférieur à 10 %",hdr_gain_below_3_percent:"HDR sans perte : gain inférieur à 3 %",numeric_quality_below_38db:"qualité insuffisante après les essais",existing_destination:"destination déjà présente",original_changed_since_inventory:"original modifié depuis l’inventaire",original_absent:"original absent",source_gallery_index_incomplete:"index source incomplet"};
         el("photo-kept-reasons").textContent = Object.entries(plan.skip_reasons || {}).map(([k,v])=>fmtCount(v)+" : "+(reasons[k] || (k.startsWith("unmapped_metadata:") ? "métadonnées non prises en charge" : k))).join(" · ") || "Aucun refus avec les réglages actuels";
         if (plan.current_timing && plan.current_timing.active_stage) {
           const st=plan.current_timing.active_stage;
@@ -439,6 +479,7 @@
     }
 
     function render() {
+      drawResources();
       drawPhotos();
       drawOverall();
       drawTransactions();
@@ -447,6 +488,19 @@
       drawStatus();
       drawETA();
       drawPipeline();
+    }
+
+    function drawResources() {
+      const api = data.api || {};
+      if (!resourceDirty && api.resources) {
+        for (const key of ["nvenc", "amf", "cpu"]) el("resource-"+key).value = api.resources[key];
+      }
+      el("resource-status").textContent = api.pending_resources
+        ? "Changement enregistré · attente de la fin du remplacement en cours"
+        : api.resources ? "Affectation active · CPU : " + ({photos:"photos",videos:"vidéos",both:"photos et vidéos",off:"pause"}[api.resources.cpu])
+          + " · vidéos nécessitant le CPU : " + fmtCount((data.worker || {}).deferred_cpu_candidates || 0)
+          + " · reprises CPU possibles : " + fmtCount((data.worker || {}).cpu_retry_candidates || 0)
+        : "Connexion au service…";
     }
 
     async function getJson(url) {
@@ -485,15 +539,18 @@
       actionFailed = false;
       render();
       try {
+        const payload = action === "resources"
+          ? Object.fromEntries(["nvenc", "amf", "cpu"].map(key => [key, el("resource-"+key).value])) : {};
         const response = await fetch("/api/" + action, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({})
+          body: JSON.stringify(payload)
         });
         const raw = await response.text();
         let body = {};
         try { body = raw ? JSON.parse(raw) : {}; } catch { body = { message: raw }; }
         if (!response.ok) throw new Error(body.error || body.message || body.detail || ("HTTP " + response.status));
+        if (action === "resources") resourceDirty = false;
         actionMessage = body.message || body.status || "Commande acceptée par le service.";
       } catch (error) {
         actionFailed = true;
@@ -507,6 +564,9 @@
 
     document.querySelectorAll("button[data-action]").forEach((button) => {
       button.addEventListener("click", () => sendAction(button.dataset.action));
+    });
+    document.querySelectorAll("select[data-resource]").forEach(select => {
+      select.addEventListener("change", () => { resourceDirty = true; });
     });
     refresh();
     window.setInterval(refresh, 4000);

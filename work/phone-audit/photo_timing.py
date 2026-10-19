@@ -4,6 +4,19 @@ import time
 import threading
 
 
+def merge_photo_timings(preparation,transfer):
+    result={'wall_seconds':round(preparation.get('wall_seconds',0)+transfer.get('wall_seconds',0),3),
+            'stages_seconds':{},'adb_operations':{},'transaction_operations':{},'active_stage':None}
+    for snapshot in (preparation,transfer):
+        for key,value in snapshot.get('stages_seconds',{}).items():
+            result['stages_seconds'][key]=round(result['stages_seconds'].get(key,0)+value,3)
+        for category in ('adb_operations','transaction_operations'):
+            for key,value in snapshot.get(category,{}).items():
+                target=result[category].setdefault(key,{'calls':0,'seconds':0,'failures':0})
+                for field in target:target[field]+=value.get(field,0)
+    return result
+
+
 class PhotoTiming:
     def __init__(self,clock=time.monotonic):
         self.clock=clock;self.started=clock();self.stages={};self.operations={};self.transaction_operations={};self.active=None;self.guard=threading.RLock()

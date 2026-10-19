@@ -73,6 +73,15 @@ class PhonePhoto:
     def touch(self,path,mtime):
         stamp=datetime.fromtimestamp(mtime,timezone.utc).strftime('%Y%m%d%H%M.%S')
         self.shell('TZ=UTC touch -m -t '+stamp+' '+shlex.quote(path),False)
+    def prepare_stage(self,path,mtime):
+        # One ADB round trip, retaining the same timestamp, size and hash checks.
+        stamp=datetime.fromtimestamp(mtime,timezone.utc).strftime('%Y%m%d%H%M.%S')
+        quoted=shlex.quote(path)
+        raw=self.shell('TZ=UTC touch -m -t '+stamp+' '+quoted+' && stat -c %s,%Y '+quoted+' && sha256sum '+quoted,False)
+        lines=raw.splitlines()
+        if len(lines)!=2 or not re.fullmatch(r'[0-9a-f]{64}',lines[1].split()[0]):
+            raise ValueError('Invalid staged photo inspection response')
+        return {'stat':tuple(map(int,lines[0].split(','))),'sha':lines[1].split()[0]}
     def free(self):return int(self.shell('df -k /data').splitlines()[1].split()[3])*1024
     def delete_stale_row(self,path,identifier):
         # The physical source has already been renamed to our verified hidden
@@ -112,7 +121,9 @@ def verify_target(phone,row,attempts=20):
                 and 'mime_type='+row['output_mime'] in raw):return current
         if attempt in (0,7,14):phone.scan(path)
         time.sleep(.5)
-    raise ValueError('Photo gallery size/date/dimensions validation failed; backups retained')
+    raise ValueError('Photo gallery size/date/dimensions validation failed; backups retained; '
+                     f'expected_size={row["compressed_bytes"]}, expected_mtime={row["mtime"]}, '
+                     f'expected_taken={expected.get("datetaken")}, expected_dimensions={row["output_resolution"]}, observed={raw}')
 
 
 def apply_photo(root,row,phone=None,metrics=None):
@@ -185,9 +196,13 @@ def apply_photo(root,row,phone=None,metrics=None):
                 phone.remove(stage)
                 stage_present=False
             if not stage_present:phone.push(compressed,stage)
-            if phone.sha(stage)!=row['compressed_sha256']:raise ValueError('Photo staging hash mismatch')
-            phone.touch(stage,row['mtime'])
-            if phone.stat(stage)!=(row['compressed_bytes'],row['mtime']):raise ValueError('Photo staging stat mismatch')
+            if hasattr(phone,'prepare_stage'):
+                staged=phone.prepare_stage(stage,row['mtime'])
+            else:
+                staged={'sha':phone.sha(stage)}
+                phone.touch(stage,row['mtime']);staged['stat']=phone.stat(stage)
+            if staged['sha']!=row['compressed_sha256']:raise ValueError('Photo staging hash mismatch')
+            if staged['stat']!=(row['compressed_bytes'],row['mtime']):raise ValueError('Photo staging stat mismatch')
             save('staged')
             if target==source and not hidden_present:
                 save('hiding_original');phone.move(source,hidden)

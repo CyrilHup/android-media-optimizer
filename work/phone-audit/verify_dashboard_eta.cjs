@@ -102,3 +102,20 @@ assert.equal(elements.get('photo-overall-progress').value,25);
 assert.equal(elements.get('photo-remaining').textContent,new Intl.NumberFormat('fr-CA',{maximumFractionDigits:0}).format(9484));
 assert.equal(elements.get('photo-replaced').textContent,'8');
 console.log(JSON.stringify({photo_global_byte_progress:true,pilot_copies_not_counted_as_replacements:true}));
+
+vm.runInContext("data.api={state:'running',resources:{nvenc:'videos',amf:'off',cpu:'videos'}};data.worker={deferred_cpu_candidates:2};drawResources()",context);
+assert.equal(elements.get('resource-cpu').value,'videos');
+assert.equal(elements.get('resource-amf').value,'off');
+assert.match(elements.get('resource-status').textContent,/nécessitant le CPU : 2/);
+vm.runInContext("resourceDirty=true;data.api.resources.cpu='photos';drawResources()",context);
+assert.equal(elements.get('resource-cpu').value,'videos','polling must not overwrite unsent selection');
+vm.runInContext("data.api.pending_resources={cpu:'photos'};drawResources()",context);
+assert.match(elements.get('resource-status').textContent,/point|attente/);
+console.log(JSON.stringify({resource_assignments:true,unsent_selection_preserved:true,safe_transition_visible:true}));
+
+vm.runInContext("data.photoPlan={...photoPlanFixture,state:'running',pipeline_mode:'prepare_while_phone_transfer',photo_transfer:{phone_path:'/storage/emulated/0/Pictures/sample.webp',status:'transferring',timing:{active_stage:'phone_transaction',wall_seconds:5}}};drawPhotos()",context);
+assert.equal(elements.get('photo-transfer-card').hidden,false);
+assert.equal(elements.get('photo-transfer-path').textContent,'sample.webp');
+assert.match(elements.get('photo-transfer-caption').textContent,/Transfert et indexation/);
+assert.match(elements.get('photo-overall-caption').textContent,/cadence en calibration/);
+console.log(JSON.stringify({photo_preparation_transfer_overlap_visible:true}));

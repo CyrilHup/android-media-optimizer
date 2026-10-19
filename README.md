@@ -43,6 +43,18 @@ Le harnais C++ est fourni; les sources et binaires tiers ne sont pas inclus. Il 
 
 Après préparation et approbation des plans locaux, lancer `Start-AndroidMediaOptimizer.cmd`. Le lanceur utilise `.venv` si disponible, sinon un Python installé; un chemin `service_python` peut aussi être renseigné dans la configuration locale. Le panneau sert les boutons Pause, Reprendre et Arrêter au prochain point sûr.
 
+« Affectation CPU / GPU » permet de mettre NVIDIA ou AMD en pause, et de réserver le CPU aux photos, aux vidéos (x265/Dolby Vision), aux deux, ou de le mettre en pause. Un changement attend l’arrêt sûr des travailleurs puis reprend avec les journaux persistés. Un arrêt/pause manuel annule un changement en attente. Les encodeurs WebP, JPEG et Ultra HDR actuels utilisent le CPU : le panneau ne promet pas d’encodage photo sur GPU.
+
+Quand les vidéos CPU sont activées, les refus de qualité/taille/budget qui n’ont jamais essayé x265 sont repris une fois sur CPU. Les vidéos déjà remplacées, les formats non pris en charge, les erreurs de décodage et les métadonnées de couleur inconnues sont exclus de ce réessai ciblé. Un nouvel échec garde l’original et ne crée pas de boucle de réessais.
+
+Les métadonnées EXIF de dimensions devenues obsolètes après recadrage sont corrigées sur la copie WebP sans déplacer les autres données TIFF ni réencoder les pixels. Les paquets vidéo explicitement marqués « discard » ne sont pas comptés comme images affichées; les autres contrôles de temps et de son restent stricts. Une erreur locale de validation garde l’original concerné et laisse la file continuer; les erreurs d’intégrité de transaction arrêtent toujours le traitement.
+
+Les photos HDR recompressées sans perte sont acceptées à partir de 3 % de gain (contre 10 % pour les autres photos). Ce chemin exige un décodage HDR vérifié, des pixels linéaires identiques et la préservation des métadonnées de gain. Les anciens refus de taille sont réessayés une fois sous la nouvelle politique; les refus suivants enregistrent aussi la taille du candidat et le gain potentiel.
+
+Le traitement photo prépare une image pendant que la précédente est transférée et indexée. Il conserve au maximum deux lots photo, avec des réservations de disque distinctes et le même verrou global de remplacement. Une pause termine le remplacement commencé et conserve la copie suivante préparée. Une coupure reprend par le journal, une erreur d’intégrité bloque le pipeline. Le panneau distingue les deux activités et calibre sa cadence sur les intervalles entre résultats, sans additionner les temps qui se chevauchent.
+
+Le processus photo et ses outils sont limités à quatre processeurs logiques quand le CPU est réservé aux photos, ou deux lorsqu’il est partagé avec les vidéos, dans la limite des processeurs disponibles. Ce plafond est appliqué à chaque reprise après changement d’affectation; la priorité reste inférieure à la normale.
+
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s work/phone-audit -p "test_*.py"
 node work/phone-audit/verify_dashboard_eta.cjs

@@ -1,6 +1,6 @@
 import unittest
 from compression_scope import eligible_video, public_video_path
-from video_timing_validation import TimingValidationError, validate_timing
+from video_timing_validation import TimingValidationError, validate_timing, validate_packet_summary
 from video_encode_options import remux_args
 
 
@@ -19,6 +19,25 @@ class ScopeTests(unittest.TestCase):
 
 
 class TimingTests(unittest.TestCase):
+    def test_packet_mismatch_is_diagnostic_per_file_error(self):
+        with self.assertRaisesRegex(TimingValidationError, 'source=1288, encoded=1287'):
+            validate_packet_summary({'nb_read_packets':'1288'}, {'nb_read_packets':'1287'}, 42.956871, 42.956871)
+
+    def test_equal_packet_count_and_duration_pass(self):
+        validate_packet_summary({'nb_read_packets':'1288'}, {'nb_read_packets':1288}, 42.956871, 42.956871)
+
+    def test_explicit_discard_packet_does_not_count_as_displayed_frame(self):
+        validate_packet_summary({'nb_read_packets':'1288'}, {'nb_read_packets':'1287'}, 42.956871, 42.956871, 1, 0)
+        with self.assertRaises(TimingValidationError):
+            validate_packet_summary({'nb_read_packets':'1288'}, {'nb_read_packets':'1286'}, 42.956871, 42.956871, 1, 0)
+
+    def test_duration_change_and_invalid_probe_values_fail_closed(self):
+        for before, after in [(42, 43), (42, None), (42, 'nan'), (42, 'inf')]:
+            with self.subTest(before=before, after=after), self.assertRaises(TimingValidationError):
+                validate_packet_summary({'nb_read_packets':'1288'}, {'nb_read_packets':'1288'}, before, after)
+        with self.assertRaises(TimingValidationError):
+            validate_packet_summary({}, {}, 42, 42)
+
     def audio(self, offset=0, payload='same'):
         return [{'pts_time': str(.023197+offset), 'data_hash':payload}]
 

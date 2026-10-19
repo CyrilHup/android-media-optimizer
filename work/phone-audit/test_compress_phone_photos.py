@@ -4,6 +4,8 @@ import hashlib
 import json
 import tempfile
 import unittest
+import threading
+import subprocess
 from unittest.mock import patch
 
 from PIL import Image
@@ -124,7 +126,7 @@ class PhotoPrepareTests(unittest.TestCase):
                 worker.require_approval()
 
     def install_prepare_mocks(self, phone, *, metadata_value=None, quality_value=None,
-                              mux_write=None, hdr=False, hdr_checks=None):
+                              mux_write=None, hdr=False, hdr_checks=None, hdr_output_ratio=None):
         calls = []
         metadata_value = metadata_value or {"issues": [], "xmp": b"", "exif": b"", "icc": b""}
         quality_value = quality_value or {
@@ -176,6 +178,12 @@ class PhotoPrepareTests(unittest.TestCase):
                 output = Path(args[-1])
                 output.parent.mkdir(parents=True, exist_ok=True)
                 output.write_bytes(source.read_bytes())
+                if hdr_output_ratio is not None:
+                    original=Path(args[args.index('pack')+1])
+                    wanted=int(original.stat().st_size*hdr_output_ratio)
+                    payload=output.read_bytes()
+                    if len(payload)>wanted:raise AssertionError('Fixture must fit requested HDR size')
+                    output.write_bytes(payload+b'\x00'*(wanted-len(payload)))
                 return ""
             if "compare" in args:
                 return json.dumps(hdr_checks)
@@ -314,6 +322,102 @@ class PhotoPrepareTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(worker.KeepOriginal, "hdr_validation_failed"):
             self.run_prepare(item, phone, hdr=True, hdr_checks=checks)
+
+    def test_verified_lossless_hdr_accepts_six_percent_saving(self):
+        source,size=self.image_source('.jpg',noisy=True)
+        item,phone=self.item_and_phone(source,size)
+        result,_=self.run_prepare(item,phone,hdr=True,hdr_output_ratio=.94)
+        self.assertGreater(result['compressed_bytes'],item['bytes']*.9)
+        self.assertTrue(result['metadata_checks']['hdr_lossless_verified'])
+
+    def test_lossless_hdr_still_keeps_negligible_saving(self):
+        source,size=self.image_source('.jpg',noisy=True)
+        item,phone=self.item_and_phone(source,size)
+        with self.assertRaisesRegex(worker.KeepOriginal,'hdr_gain_below_3_percent'):
+            self.run_prepare(item,phone,hdr=True,hdr_output_ratio=.98)
+
+
+class PhotoPipelineTests(unittest.TestCase):
+    def test_network_retry_reenters_transaction_journal_and_pause_retains_work(self):
+        from unittest.mock import Mock
+        for paused in (False,True):
+            with self.subTest(paused=paused):
+                metrics=worker.PhotoTiming();reserve=Mock()
+                row={'phone_path':'/storage/emulated/0/Pictures/sample.jpg'}
+                error=subprocess.CalledProcessError(1,['adb','shell'])
+                with patch.object(worker,'transfer_context',{}),patch.object(worker,'PhonePhoto'), \
+                     patch.object(worker,'command',return_value='pause' if paused else 'run'), \
+                     patch.object(worker.time,'sleep'), \
+                     patch.object(worker,'apply_photo',side_effect=[error,{'status':'complete'}]) as apply:
+                    if paused:
+                        with self.assertRaises(worker.Paused):worker.publish_photo(row,reserve,'photos:test',metrics)
+                        self.assertEqual(apply.call_count,1)
+                    else:
+                        result=worker.publish_photo(row,reserve,'photos:test',metrics)
+                        self.assertEqual(result['transaction']['status'],'complete')
+                        self.assertEqual(apply.call_count,2)
+                reserve.release.assert_called_once_with('photos:test')
+
+    def exercise_pipeline(self,*,pause=False,failure=False):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder);out=root/'outputs/phone-photo-compression-batches';out.mkdir(parents=True)
+            video=root/'outputs/phone-video-compression-batches';video.mkdir(parents=True)
+            worker.persist(out/'control.json',{'command':'run'})
+            items=[{'path':f'/storage/emulated/0/Pictures/sample{i}.jpg','bytes':100,'mtime':1} for i in (1,2)]
+            first_started=threading.Event();next_prepared=threading.Event()
+            released=[];acquired=[]
+            class Reserve:
+                def __init__(self,*args):pass
+                def acquire(self,owner,*args):acquired.append(owner);return True
+                def release(self,owner):released.append(owner)
+            def prepare(item,*args):
+                path=out/'temporary'/Path(item['path']).stem;path.mkdir(parents=True)
+                if item==items[1]:
+                    self.assertTrue(first_started.wait(3),'previous transfer must already be active')
+                    next_prepared.set()
+                    if pause:worker.persist(out/'control.json',{'command':'pause'})
+                return {'phone_path':item['path'],'original_bytes':100,'compressed_path':str(path/'candidate.webp')}
+            applied=[]
+            def apply(root,row,*args,**kwargs):
+                applied.append(row['phone_path'])
+                if row['phone_path']==items[0]['path']:
+                    first_started.set()
+                    if not next_prepared.wait(3):raise AssertionError('next preparation did not overlap transfer')
+                    if failure:raise ValueError('simulated target hash mismatch')
+                return {**row,'status':'complete','saved_bytes':50}
+            stop=threading.Event()
+            with patch.multiple(worker,ROOT=root,OUT=out,VIDEO=video,heartbeat_stop=stop,timing=None,transfer_pipeline=None,transfer_context=None), \
+                 patch.object(worker,'require_approval',return_value=items), \
+                 patch.object(worker,'limit_cpu'),patch.object(worker,'PhonePhoto'), \
+                 patch.object(worker,'DiskReservations',Reserve), \
+                 patch.object(worker,'prepare',side_effect=prepare),patch.object(worker,'apply_photo',side_effect=apply):
+                try:
+                    if failure:
+                        with self.assertRaisesRegex(ValueError,'simulated target hash mismatch'):worker.main()
+                    else:worker.main()
+                    status=dict(worker.state);receipts=dict(worker.receipts)
+                finally:stop.set()
+            self.assertCountEqual(acquired,released)
+            self.assertEqual(len(set(acquired)),2)
+            return status,receipts,applied
+
+    def test_next_photo_prepares_while_previous_transfer_is_active(self):
+        status,receipts,applied=self.exercise_pipeline()
+        self.assertEqual(status['state'],'complete')
+        self.assertEqual(len(receipts),2)
+        self.assertEqual(len(applied),2)
+        self.assertTrue(all(row['overlapped_phone_pipeline'] for row in receipts.values()))
+
+    def test_pause_finishes_started_transfer_but_does_not_submit_next(self):
+        status,receipts,applied=self.exercise_pipeline(pause=True)
+        self.assertEqual(status['state'],'paused')
+        self.assertEqual(len(receipts),1)
+        self.assertEqual(len(applied),1)
+
+    def test_failed_transfer_stops_pipeline_and_releases_both_reservations(self):
+        _,receipts,applied=self.exercise_pipeline(failure=True)
+        self.assertEqual(receipts,{})
+        self.assertEqual(len(applied),1)
 
 
 if __name__ == "__main__":

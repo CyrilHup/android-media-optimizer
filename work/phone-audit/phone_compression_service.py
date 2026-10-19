@@ -19,6 +19,7 @@ from photo_supervisor import PhotoSupervisor
 from network_recovery import retry_video_network_failure,fresh_worker_status
 from device import phone_transport
 from concurrent.futures import ThreadPoolExecutor
+from media_execution_mode import resource_settings,configure_resources,video_enabled,validate_resources
 
 ROOT=Path(__file__).resolve().parents[2]
 OUT=ROOT/'outputs/phone-video-compression-batches'
@@ -102,7 +103,11 @@ def persist():
 photos=PhotoSupervisor(ROOT,Job)
 
 def combined_state():
-    result={**state,**photos.snapshot(),'automatic_reconnect':True,'desired_run':desired_run}
+    config=read_json(OUT/'parallel-config.json',{})
+    pending=read_json(OUT/'resource-change.json',{})
+    result={**state,**photos.snapshot(),'automatic_reconnect':True,'desired_run':desired_run,
+            'resources':resource_settings(config),'pending_resources':pending.get('resources'),
+            'photo_gpu_available':False,'video_worker_enabled':video_enabled(config)}
     if photos.error:
         result.update(state='attention_required',error=photos.error)
     elif photos.alive() and result['state'] in ('complete','stopped','paused'):
@@ -112,9 +117,15 @@ def combined_state():
 def start_worker():
     global process,output_stream,job,desired_run
     with mutex:
+        if read_json(OUT/'resource-change.json',{}).get('resources'):
+            return 'Changement d’affectation en attente du point sûr.'
         desired_run=True
         photos.start()
         if process and process.poll() is None: return 'Le traitement est déjà en cours.'
+        if not video_enabled(read_json(OUT/'parallel-config.json',{})):
+            state.update(state='running' if photos.alive() else 'paused',error=None,worker_pid=None)
+            persist()
+            return 'Affectations appliquées ; vidéos en pause.'
         save(OUT/'control.json',{'command':'run'})
         state.update(state='starting',error=None,worker_started_utc=datetime.now(timezone.utc).isoformat())
         persist()
@@ -127,9 +138,10 @@ def start_worker():
         persist()
         return 'Traitement lancé. La reprise repart des reçus enregistrés.'
 
-def request_stop(command):
+def request_stop(command,cancel_resource_change=True):
     global desired_run
     with mutex:
+        if cancel_resource_change:save(OUT/'resource-change.json',{})
         desired_run=False
         photos.stop(command)
         save(OUT/'control.json',{'command':command})
@@ -142,12 +154,26 @@ def request_stop(command):
         persist()
         return message
 
+def request_resources(resources):
+    resources=validate_resources(resources)
+    with mutex:
+        save(OUT/'resource-change.json',{'resources':resources})
+        request_stop('pause',cancel_resource_change=False)
+    return 'Affectation enregistrée ; reprise automatique après arrêt au point sûr.'
+
+
 def monitor():
     global process,output_stream,job,connection_probe,next_probe
     while True:
         time.sleep(1)
         with mutex:
             photos.tick()
+            pending=read_json(OUT/'resource-change.json',{})
+            if pending.get('resources') and not process and not photos.alive():
+                config=configure_resources(read_json(OUT/'parallel-config.json',{}),pending['resources'])
+                save(OUT/'parallel-config.json',config)
+                save(OUT/'resource-change.json',{})
+                start_worker()
             if desired_run and not process and state['state']=='waiting_for_phone':
                 if connection_probe is None and time.monotonic()>=next_probe:
                     connection_probe=probe_executor.submit(phone_transport,ROOT/'work/android-tools/platform-tools/adb.exe')
@@ -215,7 +241,15 @@ class Handler(SimpleHTTPRequestHandler):
             self.response(403,{'error':'Commande locale non autorisée.'});return
         route=urlsplit(self.path).path
         try:
-            if route=='/api/resume': message=start_worker()
+            if route=='/api/resources':
+                length=int(self.headers.get('Content-Length','0'))
+                if not 0<length<=4096:
+                    self.response(400,{'error':'Invalid resource settings payload'});return
+                payload=json.loads(self.rfile.read(length))
+                try:message=request_resources(payload)
+                except ValueError as error:
+                    self.response(400,{'error':str(error)});return
+            elif route=='/api/resume': message=start_worker()
             elif route=='/api/pause': message=request_stop('pause')
             elif route=='/api/stop': message=request_stop('stop')
             elif route=='/api/shutdown':

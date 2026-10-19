@@ -11,6 +11,47 @@ from PIL import Image, ImageCms
 WEBPMUX=Path('C:/msys64/mingw64/bin/webpmux.exe')
 
 
+def normalize_exif_dimensions(payload,size):
+    """Patch existing TIFF dimension scalars without moving opaque metadata."""
+    if not payload:return payload,[]
+    prefix=6 if payload.startswith(b'Exif\x00\x00') else 0
+    data=bytearray(payload)
+    header=data[prefix:prefix+4]
+    if header not in (b'II\x2a\x00',b'MM\x00\x2a'):
+        raise ValueError('Invalid EXIF TIFF header')
+    endian='<' if header[:2]==b'II' else '>'
+    changes=[]
+    def unpack(fmt,offset):
+        length=struct.calcsize(fmt)
+        if offset<prefix or offset+length>len(data):raise ValueError('Truncated EXIF dimension structure')
+        return struct.unpack_from(endian+fmt,data,offset)
+    def visit(relative,camera=False):
+        offset=prefix+relative
+        count=unpack('H',offset)[0]
+        if offset+2+count*12+4>len(data):raise ValueError('Truncated EXIF directory')
+        nested=None
+        for index in range(count):
+            entry=offset+2+index*12
+            tag,kind,items=unpack('HHI',entry)
+            if not camera and tag==34665:
+                if kind!=4 or items!=1:raise ValueError('Unsupported EXIF camera directory')
+                nested=unpack('I',entry+8)[0]
+            tags={40962:0,40963:1} if camera else {256:0,257:1}
+            if tag not in tags:continue
+            if kind not in (3,4) or items!=1:raise ValueError('Unsupported EXIF dimension scalar')
+            fmt='H' if kind==3 else 'I'
+            before=unpack(fmt,entry+8)[0];wanted=size[tags[tag]]
+            if not 0<wanted<=(65535 if kind==3 else 4294967295):raise ValueError('EXIF dimension overflow')
+            if before!=wanted:
+                struct.pack_into(endian+fmt,data,entry+8,wanted)
+                changes.append({'tag':tag,'before':before,'after':wanted})
+        return nested
+    first=unpack('I',prefix+4)[0]
+    nested=visit(first)
+    if nested:visit(nested,True)
+    return bytes(data),changes
+
+
 def raw_profile_exif(text):
     lines=text.strip().splitlines()
     if len(lines)<3 or lines[0].strip().casefold() not in ('app1','exif','generic profile'):
@@ -85,6 +126,10 @@ def inject_metadata(source,encoded,target,mtime=None,gallery_taken_ms=None,sourc
     if target.resolve() in (source.resolve(),encoded.resolve()):
         raise ValueError('Metadata output must be a new local copy')
     values=dict(source_metadata) if source_metadata is not None else metadata(source)
+    with Image.open(source) as image:source_size=image.size
+    with Image.open(encoded) as image:
+        if image.size!=source_size:raise ValueError('Encoded dimensions changed before metadata mux')
+    values['exif'],dimension_changes=normalize_exif_dimensions(values['exif'],source_size)
     date_enriched=False
     if gallery_taken_ms is not None and gallery_taken_ms>0:
         exif=Image.Exif()
@@ -137,5 +182,7 @@ def inject_metadata(source,encoded,target,mtime=None,gallery_taken_ms=None,sourc
             'mtime_preserved':mtime is not None,'srgb_mapped_to_icc':values['srgb_mapping'],
             'raw_profile_exif_recovered':values['raw_profile_recovered'],
             'capture_date_enriched_from_original_mediastore':date_enriched,
+            'exif_dimensions_normalized':dimension_changes,
+            'source_exif_bytes_identical':not dimension_changes and not date_enriched,
             'webp_exif_uses_tiff_header':not wire['exif'] or wire['exif'].startswith((b'II\x2a\x00',b'MM\x00\x2a')),
             'unsupported_features':values['issues']}

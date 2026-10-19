@@ -1,9 +1,14 @@
 import unittest
-from network_recovery import retry_video_network_failure,fresh_worker_status
+from network_recovery import retry_video_network_failure,fresh_worker_status,adb_connection_failure
 from photo_timing import PhotoTiming
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_confirmed_adb_daemon_failure_restarts_but_permission_failure_does_not(self):
+        message='ADB connection failure: cannot connect to daemon at tcp:5037: system lacked sufficient buffer space (10055)'
+        self.assertTrue(adb_connection_failure(message))
+        self.assertTrue(retry_video_network_failure({'error':message}))
+        self.assertFalse(retry_video_network_failure({'error':'ADB connection failure: permission denied'}))
     def test_only_confirmed_network_failure_restarts(self):
         error='The previously verified Nothing phone is not connected.'
         self.assertTrue(retry_video_network_failure({'error':error}))

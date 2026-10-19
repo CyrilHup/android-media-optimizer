@@ -17,7 +17,7 @@ from compression_policy import VERSION, receipt_is_final
 from compression_workflow import cpu_only_row
 from compression_scope import eligible_video
 from compression_work_claims import with_cpu_backlog
-from media_execution_mode import plan_video_work
+from media_execution_mode import plan_video_work,cpu_retry_candidate
 from parallel_resource_locks import file_mutex
 from phone_video_transaction import recover_pending
 from shared_json import read_json,MISSING
@@ -62,7 +62,7 @@ def assign_lanes(pending,cache,available,cpu_small_limit=8):
     lanes['cpu']=[]
     ordinary=[]
     for row in pending:
-        if cpu_only_row(row,cache):
+        if row.get('cpu_retry_only') or cpu_only_row(row,cache):
             lanes['cpu'].append(row)
         else:
             ordinary.append(row)
@@ -143,8 +143,11 @@ def run(startup_leases):
     save(OUT/'validation-receipts.json',{'records':baseline})
     latest={r['phone_path']:r for r in baseline}
     completed_before={t['phone_path'] for t in transactions if t.get('phone_hash_verified')}
-    done=completed_before|{path for path,r in latest.items() if receipt_is_final(r)}
-    pending=[r for r in queue if r['path'] not in done]
+    execution_config=read(OUT/'parallel-config.json',{})
+    cpu_candidates={path for path,r in latest.items() if cpu_retry_candidate(r)}
+    retries=cpu_candidates if execution_config.get('cpu_video_enabled',False) else set()
+    done=completed_before|{path for path,r in latest.items() if receipt_is_final(r) and path not in retries}
+    pending=[{**r,**({'cpu_retry_only':True} if r['path'] in cpu_candidates else {})} for r in queue if r['path'] not in done]
     pending.sort(key=lambda row:2 if latest.get(row['path'],{}).get('status','').startswith(('paused_','error_','pending_phone_transfer')) else 1 if latest.get(row['path'],{}).get('status','').startswith('skipped') else 0,reverse=True)
     cache=read(OUT/'preflight-cache.json',{'records':[]})
     cache={r['phone_path']:r for r in cache['records']}
@@ -155,12 +158,14 @@ def run(startup_leases):
     available,capabilities=detect_encoders('C:/ProgramData/chocolatey/lib/ffmpeg/tools/ffmpeg/bin/ffmpeg.exe',WORK)
     save(OUT/'encoder-capabilities.json',capabilities)
     execution_config=read(OUT/'parallel-config.json',{})
+    available=[key for key in available if key in execution_config.get('preferred_encoders',available)]
     lanes,deferred=plan_video_work(pending,cache,available,execution_config,assign_lanes,with_cpu_backlog)
     save(OUT/'deferred-cpu-videos.json',{'reason':'CPU reserved for photos' if deferred else None,'records':deferred})
     save(OUT/'parallel-assignment.json',{'policy_version':VERSION,'created_utc':datetime.now(timezone.utc).isoformat(),'scope':'GPU assignments plus shared small-video CPU backlog; atomic per-run claims give each file one owner. One original per lane and one global phone mutation lock.','cpu_small_limit':8,'lanes':{key:{'files':len(rows),'original_bytes':sum(r['bytes'] for r in rows),'paths':[r['path'] for r in rows]} for key,rows in lanes.items()}})
     streams=[]
     children={}
     error=None
+    failure_details={}
     active_wall=0.0
     last=time.monotonic()
     previous_active=True
@@ -195,7 +200,7 @@ def run(startup_leases):
             latest={r['phone_path']:r for r in receipts['records']}
             journal=read(OUT/'transactions.json',{'transactions':[]})['transactions']
             verified={t['phone_path'] for t in journal if t.get('phone_hash_verified')}
-            final=verified|{path for path,r in latest.items() if receipt_is_final(r)}
+            final=verified|{path for path,r in latest.items() if receipt_is_final(r) and not (path in retries and cpu_retry_candidate(r))}
             remaining=[r for r in queue if r['path'] not in final]
             completed_new=[t for t in journal if t.get('phone_hash_verified') and t['phone_path'] not in completed_before]
             new_bytes=sum(t['original_bytes'] for t in completed_new)
@@ -205,9 +210,24 @@ def run(startup_leases):
                 eta_seconds=max([eta_seconds,*tails])
             running=[key for key,child in children.items() if child.poll() is None]
             failed=[key for key,child in children.items() if child.poll() not in (None,0)]
-            if failed and error is None:
-                error='; '.join(key+': '+str(statuses[key].get('error') or 'worker exited '+str(children[key].returncode)+'; see parallel/'+key+'/worker.log') for key in failed)
+            if any(key not in failure_details for key in failed):
+                for key in failed:
+                    if key in failure_details:continue
+                    folder=OUT/'parallel'/key
+                    fresh=read_json(folder/'worker-status.json',default=statuses[key])
+                    history=read_json(folder/'validation-receipts.json',default={'records':[]})['records']
+                    tail=history[-1] if history else {}
+                    detail=fresh.get('error') or (tail.get('error') if tail.get('status')=='error_backup_retained' else None)
+                    if not detail:
+                        lines=(folder/'worker.log').read_text(encoding='utf-8',errors='replace').strip().splitlines()
+                        detail=lines[-1] if lines else f'worker exited {children[key].returncode}'
+                    statuses[key]={**fresh,'status':'attention_required','error':detail}
+                    failure_details[key]=detail
+                error='; '.join(key+': '+str(failure_details[key]) for key in failed)
                 save(OUT/'control.json',{'command':'stop'})
+            for key in failed:
+                if key in failure_details:
+                    statuses[key]={**statuses[key],'status':'attention_required','error':failure_details[key]}
             control=read(OUT/'control.json',{}).get('command','run')
             previous_active=any(statuses[key].get('status')=='running' for key in running)
             workers=[{'lane':key,'pid':children[key].pid,**statuses[key]} for key in children]
@@ -221,6 +241,7 @@ def run(startup_leases):
             deferred_paths={row['path'] for row in deferred}|{path for path,r in latest.items() if r.get('status')=='deferred_cpu_reserved_for_photos'}
             published['deferred_cpu_candidates']=len(deferred_paths)
             published['cpu_video_enabled']=execution_config.get('cpu_video_enabled',True)
+            published['cpu_retry_candidates']=sum(cpu_retry_candidate(r) for r in latest.values())
             if not running and not error and control=='run' and deferred_paths:
                 published['phase']='GPU video work complete; CPU-only videos deferred for photos'
             save(OUT/'worker-status.json',published)

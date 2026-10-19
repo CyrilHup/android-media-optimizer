@@ -17,6 +17,23 @@ class SimulatedInterruption(RuntimeError):
     pass
 
 
+class StagedSnapshotTests(unittest.TestCase):
+    def test_staging_checks_use_one_adb_call(self):
+        phone=transaction.PhonePhoto.__new__(transaction.PhonePhoto)
+        expected='a'*64
+        with patch.object(phone,'shell',return_value='123,1700000000\n'+expected+'  /safe/stage') as shell:
+            result=phone.prepare_stage('/safe/stage',1700000000)
+        self.assertEqual(result,{'stat':(123,1700000000),'sha':expected})
+        shell.assert_called_once()
+        self.assertIn('&& stat',shell.call_args.args[0])
+        self.assertIn('&& sha256sum',shell.call_args.args[0])
+
+    def test_invalid_staging_output_cannot_pass(self):
+        phone=transaction.PhonePhoto.__new__(transaction.PhonePhoto)
+        with patch.object(phone,'shell',return_value='123,1700000000\ninvalid /safe/stage'):
+            with self.assertRaises(ValueError):phone.prepare_stage('/safe/stage',1700000000)
+
+
 class FakePhone:
     """Small MediaStore/filesystem model implementing photo_transaction's API."""
 

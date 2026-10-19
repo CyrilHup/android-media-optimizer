@@ -18,6 +18,8 @@ class PhotoSupervisor:
 
     def start(self):
         self.tick()
+        config=read_json(self.root/'outputs/phone-video-compression-batches/parallel-config.json',default={})
+        if not config.get('photos_enabled',True):return
         if not (self.out/'bulk-authorization.json').exists():return
         if self.alive():
             persist(self.out/'control.json',{'command':'run'});return

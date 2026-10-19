@@ -3,7 +3,20 @@ import re
 from datetime import datetime
 
 
+def adb_connection_failure(message):
+    """Only explicit transport/daemon failures, never generic nonzero exits."""
+    text=str(message or '').lower()
+    return any(marker in text for marker in (
+        'cannot connect to daemon', 'cannot connect to 127.0.0.1:5037',
+        'device offline', 'device not found', 'no devices/emulators found',
+        'connection reset by peer', 'closed connection',
+        'system lacked sufficient buffer space',
+    ))
+
+
 def network_error_only(message):
+    if str(message or '').startswith('ADB connection failure: '):
+        return adb_connection_failure(message)
     return bool(re.fullmatch(r'(?:(?:device\.)?PhoneUnavailableError: |Phone transfer failed; backups retained: )?The previously verified Nothing phone is not connected\.',str(message or '')))
 
 

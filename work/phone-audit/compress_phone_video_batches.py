@@ -23,15 +23,16 @@ if __name__=='__main__' and not os.environ.get('PHONE_COMPRESSION_LANE'):
     if parallel_config.exists() and json.loads(parallel_config.read_text(encoding='utf-8')).get('enabled'):
         from parallel_compression_coordinator import main as parallel_main
         raise SystemExit(parallel_main())
-from device import phone_transport,read_phone_shell
+from device import phone_transport,read_phone_shell,PhoneUnavailableError
+from network_recovery import adb_connection_failure
 from phone_video_transaction import apply,recover_pending
 from compression_policy import VERSION,COLOR_ENUMS,classify,quality_passes,receipt_is_final,failure_reason
 from video_metadata import validate_recording_tags
 from video_encode_options import remux_args
 from compression_scope import eligible_video
 from compression_work_claims import claim_file
-from media_execution_mode import permitted_video_encoders
-from video_timing_validation import validate_timing,TimingValidationError
+from media_execution_mode import permitted_video_encoders,cpu_retry_candidate
+from video_timing_validation import validate_timing,validate_packet_summary,TimingValidationError
 from video_quality_filters import quality_filter
 from dolby_validation import FRAME_ENTRIES,validate_config,compare_frames,DolbyValidationError
 from adaptive_bitrate import plan_bitrates,estimate_projected_output_bytes
@@ -374,13 +375,16 @@ def run(args,name,phase,duration=None,decode=False,max_bytes=None):
                 else:
                     update()
             if process.returncode:
+                detail=log.read_text(encoding='utf-8',errors='replace')[-3000:]
+                if args[0]==str(ADB) and adb_connection_failure(detail):
+                    raise PhoneUnavailableError('ADB connection failure: '+detail.strip())
                 error=MediaCommandError if args[0]==FFMPEG else RuntimeError
                 raise error(f'{name} failed; see {log}')
         finally:
             if process.poll() is None:
                 process.terminate()
                 process.wait(timeout=30)
-    if decode and log.stat().st_size: raise RuntimeError('Full decode reported errors: '+str(log))
+    if decode and log.stat().st_size: raise MediaCommandError('Full decode reported errors: '+str(log))
     return log
 
 def probe(path,packets=False):
@@ -390,9 +394,12 @@ def probe(path,packets=False):
 def rotation(stream):
     return [s.get('rotation') for s in stream.get('side_data_list',[]) if s.get('side_data_type')=='Display Matrix']
 
+def video_packets(path):
+    args=[FFPROBE,'-v','error','-select_streams','v:0','-show_packets','-show_entries','packet=pts_time,flags','-of','json',str(path)]
+    return json.loads(subprocess.run(args,capture_output=True,check=True,timeout=180).stdout)['packets']
+
 def video_pts(path):
-    args=[FFPROBE,'-v','error','-select_streams','v:0','-show_packets','-show_entries','packet=pts_time','-of','json',str(path)]
-    return sorted(float(p['pts_time']) for p in json.loads(subprocess.run(args,capture_output=True,check=True,timeout=180).stdout)['packets'])
+    return sorted(float(p['pts_time']) for p in video_packets(path) if 'D' not in p.get('flags',''))
 
 def audio(path):
     args=[FFPROBE,'-v','error','-select_streams','a','-show_packets','-show_data_hash','sha256','-show_entries','packet=stream_index,data_hash,pts_time','-of','json',str(path)]
@@ -481,7 +488,8 @@ for row in inventory:
 queue.sort(key=lambda r:(r['path'] in initial_backups,r['bytes']),reverse=True)
 write_json(OUT/'queue.json',{'scope':'Public videos of at least 25 MiB, plus saved Instagram videos of any size. Hidden/private folders excluded. Unsupported formats or low savings are skipped.','records':queue})
 latest_receipts={r['phone_path']:r for r in receipts['records']}
-done={path for path,r in latest_receipts.items() if receipt_is_final(r)}
+cpu_retry_paths={path for path,r in latest_receipts.items() if LANE=='cpu' and os.environ.get('PHONE_VIDEO_CPU_ALLOWED','1')!='0' and cpu_retry_candidate(r)}
+done={path for path,r in latest_receipts.items() if receipt_is_final(r) and path not in cpu_retry_paths}
 if not LANE: recover_pending()
 transactions=read_json(GLOBAL_OUT/'transactions.json')
 _last_journal_snapshot=transactions
@@ -510,6 +518,8 @@ update(phase='Checking available GPU encoders')
 if LANE:
     encoder_capabilities=json.loads((GLOBAL_OUT/'encoder-capabilities.json').read_text(encoding='utf-8'))
     gpu_encoders=[key for key in ('nvenc','amf') if encoder_capabilities.get(key,{}).get('available')]
+    allowed=json.loads((GLOBAL_OUT/'parallel-config.json').read_text(encoding='utf-8')).get('preferred_encoders',gpu_encoders)
+    gpu_encoders=[key for key in gpu_encoders if key in allowed]
 else:
     gpu_encoders,encoder_capabilities=detect_encoders(FFMPEG,WORK)
 write_json(OUT/'encoder-capabilities.json',encoder_capabilities)
@@ -542,6 +552,7 @@ try:
         raw=WORK/(token+'-raw.mp4')
         record={'phone_path':path,'media_store_path':media_paths.get(path.casefold(),path),'original_bytes':row['bytes'],'mtime':row['mtime'],'policy':'Source-adaptive bitrate; GPU-first; maximum 1080p; original FPS/audio/colour range retained','policy_version':VERSION,'started_utc':datetime.now(timezone.utc).isoformat()}
         record['backup_path']=str(backup)
+        if path in cpu_retry_paths:record['cpu_retry_after_gpu_refusal']=True
         eta_tracker.begin_file(path,row['bytes'])
         update(current_file=path,current_original_bytes=row['bytes'],remaining_candidates=len(pending)-number,remaining_original_bytes=remaining_original_bytes,phase='Connecting',error=None,active_encoder=None)
         try:
@@ -624,6 +635,7 @@ try:
             # Hardware may fail for a particular colour format even if its basic
             # probe passed. Screen every route on short clips before full encoding.
             encoders=permitted_video_encoders(gpu_encoders,LANE,route['dolby'],os.environ.get('PHONE_VIDEO_CPU_ALLOWED','1')!='0')
+            if path in cpu_retry_paths:encoders=['x265']
             candidates=[(encoder,bitrate) for encoder in encoders for bitrate in bitrate_plan['targets']]
             record['attempts']=[]
             previous_screen=latest_receipts.get(path,{})
@@ -733,9 +745,16 @@ try:
                     break
                 final=probe(compressed,True)
                 fv=next(s for s in final['streams'] if s['codec_type']=='video')
-                assert (fv['width'],fv['height'])==(width,height)
-                assert all(v[k]==fv[k] for k in colors) and rotation(v)==rotation(fv)
-                assert v['nb_read_packets']==fv['nb_read_packets'] and abs(duration-float(final['format']['duration']))<.1
+                if (fv['width'],fv['height'])!=(width,height):
+                    raise MediaCommandError(f"Output resolution changed: expected={width}x{height}, encoded={fv['width']}x{fv['height']}")
+                if not all(v[k]==fv.get(k) for k in colors) or rotation(v)!=rotation(fv):
+                    raise MediaCommandError('Output colour metadata or orientation changed')
+                source_discarded=target_discarded=0
+                if v.get('nb_read_packets')!=fv.get('nb_read_packets'):
+                    source_discarded=sum('D' in packet.get('flags','') for packet in video_packets(backup))
+                    target_discarded=sum('D' in packet.get('flags','') for packet in video_packets(compressed))
+                    record['video_discard_packets']={'source':source_discarded,'encoded':target_discarded}
+                validate_packet_summary(v,fv,duration,final['format'].get('duration'),source_discarded,target_discarded)
                 record['recording_metadata_checks']=validate_recording_tags(info['format'].get('tags',{}),final['format'].get('tags',{}))
                 if v.get('tags',{}).get('timecode'):
                     if v['tags']['timecode']!=fv.get('tags',{}).get('timecode'):
