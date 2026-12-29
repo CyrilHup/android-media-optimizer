@@ -2,6 +2,16 @@
 
 Outil local pour réduire le stockage des photos et vidéos d’un téléphone Android, avec tableau de bord et reprise après interruption. Le superviseur tourne en arrière-plan sur Windows; l’interface est accessible sur http://127.0.0.1:8878/phone-video-compression-batches/progress.html.
 
+## Essayer la reprise hors ligne
+
+Depuis la racine du dépôt, lancez ces tests avec Python 3.12 (remplacez `python` par `python3.12` si nécessaire). La bibliothèque standard suffit. Aucun téléphone, ADB, fichier de configuration ou média personnel n’est nécessaire.
+
+```sh
+python -B -m unittest discover -s work/phone-audit -p "test_phone_adb_recovery.py" -v
+```
+
+Le résultat attendu est `OK`. Dans [le test de reprise](work/phone-audit/test_phone_adb_recovery.py), le téléphone simulé signale que la vidéo a changé juste avant le nettoyage. Le test `test_changed_phone_hash_blocks_cleanup` vérifie que [la transaction](work/phone-audit/phone_video_transaction.py) conserve les deux copies locales dans le dossier temporaire. Hors Windows, ces tests simulent aussi les verrous de fichiers.
+
 ## Fonctionnement
 
 - Vidéos : débit adapté à la source, résolution plafonnée à 1080p, voies NVIDIA NVENC et AMD AMF; voie CPU optionnelle.
@@ -16,7 +26,9 @@ Il s’agit de l’extraction d’un outil personnel en cours d’utilisation, p
 
 Les scripts historiques de nettoyage d’applications et les captures du téléphone ne sont pas distribués. Les sources restent dans `work/phone-audit/` pour préserver les chemins attendus par les checkpoints.
 
-## Environnement
+## Environnement pour un appareil réel
+
+Le traitement peut remplacer des fichiers sur le téléphone et supprimer les copies de travail après vérification. Conservez une sauvegarde indépendante et utilisez Python sans `-O` ni `-OO`, car certains contrôles du traitement vidéo reposent encore sur `assert`.
 
 Windows, Python 3.12, Pillow (version testée épinglée dans `requirements.txt`). Node.js sert uniquement au test hors ligne du tableau de bord. Les tests unitaires utilisent des données synthétiques et des téléphones simulés.
 
