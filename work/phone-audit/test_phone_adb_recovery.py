@@ -1,8 +1,10 @@
 """Mocked phone failure paths; no real ADB or personal media operations."""
+from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -33,7 +35,14 @@ class ReadRetryTests(unittest.TestCase):
 
 
 class TransactionRecoveryTests(unittest.TestCase):
-    def recover(self,corrupt_phone=False,scan_failure=False,index_never_updates=False):
+    def setUp(self):
+        # Single-threaded fixtures only. Keep real byte-range locks on Windows.
+        if sys.platform != 'win32':
+            self.enterContext(patch.object(transaction, 'file_mutex', return_value=nullcontext()))
+            self.enterContext(patch('shared_json.file_mutex', return_value=nullcontext()))
+
+    def recover(self,scan_failure=False,index_never_updates=False,*,fault=None,expected_error=None):
+        corrupt_phone = fault == 'corrupt_phone'
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary)
             out=root/'outputs/phone-video-compression-batches'
@@ -50,14 +59,24 @@ class TransactionRecoveryTests(unittest.TestCase):
                  'output_resolution':[1920,1080],'free_before_bytes':10_000_000,
                  'media_before':'_id=1, _size=8, date_modified=1000, datetaken=500, width=3840, height=2160',
                  'status':'replaced_verifying','original_backup_deleted':False,'compressed_pc_copy_deleted':False}
+            if fault in ('missing_backup', 'invalid_verification', 'partial_cleanup'):
+                original.unlink()
+                if fault == 'invalid_verification':
+                    row['phone_hash_verified'] = 'false'
+                if fault == 'partial_cleanup':
+                    row['phone_hash_verified'] = True
+                    row['original_backup_deleted'] = True
             journal=out/'transactions.json'
             journal.write_text(json.dumps({'transactions':[row]}),encoding='utf-8')
             telemetry=[]
             queries=[]
             scans=[]
             def read(_adb,transport,command,**_):
-                if command.startswith('sha256sum '):return ('wrong' if corrupt_phone else compressed_hash)+'  file',transport
-                if command.startswith('stat '):return '4,1000',transport
+                if command.startswith('sha256sum '):
+                    # Telemetry runs after index verification, just before cleanup.
+                    changed = corrupt_phone or (fault == 'changed_phone' and bool(telemetry))
+                    return ('wrong' if changed else compressed_hash)+'  file',transport
+                if command.startswith('stat '):return ('8,1000' if corrupt_phone else '4,1000'),transport
                 if command.startswith('content query '):
                     queries.append(command)
                     if index_never_updates or (scan_failure and len(queries)<3):
@@ -68,6 +87,10 @@ class TransactionRecoveryTests(unittest.TestCase):
                     self.assertEqual(persisted['status'],'verified_phone_replacement')
                     self.assertTrue(persisted['phone_hash_verified'])
                     self.assertEqual(persisted['media_index_updated'],not index_never_updates)
+                    if fault == 'unexpected_error':
+                        raise RuntimeError('unexpected telemetry error')
+                    if fault == 'changed_candidate':
+                        candidate.write_bytes(b'changed')
                     telemetry.append('failed-after-durable-verification')
                     raise subprocess.CalledProcessError(1,['adb'],stderr=b'transient df failure')
                 raise AssertionError('Unexpected read '+command)
@@ -80,10 +103,21 @@ class TransactionRecoveryTests(unittest.TestCase):
                     raise subprocess.CalledProcessError(1,args,stderr=b'transient scan failure')
                 return SimpleNamespace(stdout=b'Broadcast completed')
             with patch.object(transaction,'ROOT',root),patch.object(transaction,'OUT',out),patch.object(transaction,'JOURNAL',journal),patch.object(transaction,'phone_transport',return_value='verified'),patch.object(transaction,'read_phone_shell',side_effect=read),patch.object(transaction.subprocess,'run',side_effect=mutate),patch.object(transaction.time,'sleep'),patch('builtins.print'):
-                if corrupt_phone:
-                    with self.assertRaises(AssertionError):transaction.apply(row,resume_index=0)
-                    self.assertTrue(original.exists() and candidate.exists())
-                    self.assertEqual(telemetry,[])
+                if expected_error:
+                    with self.assertRaisesRegex(*expected_error):
+                        transaction.apply(row,resume_index=0)
+                    if fault in ('missing_backup', 'invalid_verification'):
+                        self.assertFalse(original.exists())
+                    else:
+                        self.assertEqual(original.read_bytes(),b'original')
+                    self.assertEqual(candidate.read_bytes(),b'changed' if fault == 'changed_candidate' else b'copy')
+                    self.assertEqual(scans,[])
+                    persisted=json.loads(journal.read_text(encoding='utf-8'))['transactions'][0]
+                    if fault in ('changed_phone', 'changed_candidate', 'unexpected_error'):
+                        self.assertEqual(persisted['status'],'verified_phone_replacement')
+                    else:
+                        self.assertEqual(persisted,row)
+                        self.assertEqual(telemetry,[])
                 else:
                     result=transaction.apply(row,resume_index=0)
                     self.assertEqual(result['status'],'verified_phone_replacement' if index_never_updates else 'complete_temporary_copies_removed')
@@ -95,8 +129,36 @@ class TransactionRecoveryTests(unittest.TestCase):
                     self.assertEqual(len(scans),3 if index_never_updates else 1 if scan_failure else 0)
                     if scan_failure:self.assertIn('transient scan failure',result['scan_broadcast_errors'][0]['stderr'])
 
+    def test_private_path_rejected_before_transport_lookup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            with (patch.object(transaction, 'OUT', out),
+                  patch.object(transaction, 'JOURNAL', out/'transactions.json'),
+                  patch.object(transaction, 'phone_transport', side_effect=RuntimeError('unexpected lookup')) as lookup):
+                with self.assertRaisesRegex(AssertionError, 'outside public scope'):
+                    transaction.apply({'phone_path': '/storage/emulated/0/Movies/private/test.mp4'})
+                lookup.assert_not_called()
+
+    def test_changed_phone_hash_blocks_cleanup(self):
+        self.recover(fault='changed_phone', expected_error=(AssertionError, 'Phone video hash changed before cleanup'))
+
+    def test_changed_candidate_preserves_original_backup(self):
+        self.recover(fault='changed_candidate', expected_error=(AssertionError, 'Candidate hash changed before cleanup'))
+
+    def test_unexpected_error_stops_before_cleanup(self):
+        self.recover(fault='unexpected_error', expected_error=(RuntimeError, 'unexpected telemetry error'))
+
+    def test_missing_backup_requires_explicit_verification(self):
+        for fault in ('missing_backup', 'invalid_verification'):
+            with self.subTest(fault=fault):
+                self.recover(fault=fault, expected_error=(AssertionError, 'Missing backup before verification'))
+
+    def test_verified_partial_cleanup_can_resume(self):
+        self.recover(fault='partial_cleanup')
+
     def test_optional_df_failure_does_not_invalidate_verified_recovery(self):self.recover()
-    def test_critical_hash_mismatch_still_preserves_both_backups(self):self.recover(corrupt_phone=True)
+    def test_critical_hash_mismatch_still_preserves_both_backups(self):
+        self.recover(fault='corrupt_phone', expected_error=(AssertionError, 'Original phone video hash mismatch'))
     def test_failed_scan_is_not_fatal_when_actual_index_becomes_correct(self):self.recover(scan_failure=True)
     def test_failed_scans_never_allow_cleanup_when_index_stays_wrong(self):self.recover(scan_failure=True,index_never_updates=True)
 

@@ -16,8 +16,13 @@ from compression_scope import public_video_path
 ROOT = Path(__file__).resolve().parents[2]
 ADB = ROOT/'work/android-tools/platform-tools/adb.exe'
 OUT = ROOT/'outputs/phone-video-compression-batches'
-OUT.mkdir(exist_ok=True)
 JOURNAL = OUT/'transactions.json'
+
+def _require(condition, message):
+    # Keep the existing failure type, including under python -O.
+    if not condition:
+        raise AssertionError(message)
+
 
 def sha(path):
     with Path(path).open('rb') as stream:
@@ -51,6 +56,8 @@ def _apply_locked(record, remove_temporary=True, resume_index=None):
     transaction=journal['transactions'][resume_index] if resume_index is not None else None
     if transaction is not None:
         record=dict(transaction)
+    path = record['phone_path']
+    _require(public_video_path(path), 'Video path outside public scope')
     transport = phone_transport(ADB)
     def shell(command, timeout=180,read_only=False):
         nonlocal transport
@@ -70,29 +77,37 @@ def _apply_locked(record, remove_temporary=True, resume_index=None):
         return {key:int(value) for key,value in re.findall(r'(\b_id|_size|date_modified|datetaken|width|height)=(-?\d+)',row)}
     original = Path(record['backup_path'])
     compressed = Path(record['compressed_path'])
-    path = record['phone_path']
-    assert public_video_path(path)
     live_hash=phone_sha(path)
     already_replaced=resume_index is not None and live_hash==record['compressed_sha256']
-    if original.exists(): assert sha(original)==record['original_sha256']
-    else: assert already_replaced and transaction.get('phone_hash_verified')
-    if compressed.exists(): assert sha(compressed)==record['compressed_sha256']
-    else: assert already_replaced and transaction.get('phone_hash_verified')
+    verified_replacement = already_replaced and transaction.get('phone_hash_verified') is True
+    if original.exists():
+        _require(sha(original) == record['original_sha256'], 'Backup hash mismatch')
+    else:
+        _require(verified_replacement, 'Missing backup before verification')
+    candidate_present = compressed.exists()
+    if candidate_present:
+        _require(sha(compressed) == record['compressed_sha256'], 'Candidate hash mismatch')
+    else:
+        _require(verified_replacement, 'Missing candidate before verification')
     before_stat=tuple(transaction['phone_stat_before']) if transaction else stat(path)
     if already_replaced:
-        assert stat(path)==(record['compressed_bytes'],record['mtime'])
+        _require(stat(path) == (record['compressed_bytes'], record['mtime']),
+                 'Recovered phone video stat mismatch')
     else:
-        assert stat(path)==before_stat==(record['original_bytes'],record['mtime'])
-        assert live_hash==record['original_sha256']
+        _require(stat(path) == before_stat == (record['original_bytes'], record['mtime']),
+                 'Original phone video stat mismatch')
+        _require(live_hash == record['original_sha256'], 'Original phone video hash mismatch')
     free_before = transaction.get('free_before_bytes') if already_replaced else int(shell('df -k /data',read_only=True).splitlines()[1].split()[3])*1024
-    assert already_replaced or free_before > record['compressed_bytes']+1024**3
+    _require(already_replaced or free_before > record['compressed_bytes']+1024**3,
+             'Insufficient space to stage video')
     stage = str(Path(path).parent).replace('\\','/')+'/.codex-compress-'+Path(path).name
     # A leftover stage is preserved for inspection rather than silently replaced.
     if transaction:
-        assert transaction['phone_stage_path']==stage
+        _require(transaction['phone_stage_path'] == stage, 'Unexpected staging path in journal')
         transaction['recovery_started_utc']=datetime.now(timezone.utc).isoformat()
     else:
-        assert shell('if [ -e '+shlex.quote(stage)+' ]; then echo exists; fi',read_only=True) != 'exists'
+        _require(shell('if [ -e '+shlex.quote(stage)+' ]; then echo exists; fi', read_only=True) != 'exists',
+                 'Video staging path already exists')
         transaction = {**record, 'status':'staging','started_utc':datetime.now(timezone.utc).isoformat(),'phone_stage_path':stage,'phone_stat_before':before_stat,'media_before':media_row(),'free_before_bytes':free_before,'original_backup_deleted':False,'compressed_pc_copy_deleted':False}
         journal['transactions'].append(transaction)
     def save():
@@ -110,16 +125,17 @@ def _apply_locked(record, remove_temporary=True, resume_index=None):
     if not already_replaced:
         print(json.dumps({'staging':path,'bytes':record['compressed_bytes']}),flush=True)
         subprocess.run([str(ADB),'-s',transport,'push',str(compressed),stage],capture_output=True,check=True,timeout=900)
-        assert phone_sha(stage) == record['compressed_sha256']
+        _require(phone_sha(stage) == record['compressed_sha256'], 'Staged video hash mismatch')
         timestamp=datetime.fromtimestamp(record['mtime'],timezone.utc).strftime('%Y%m%d%H%M.%S')
         shell('TZ=UTC touch -m -t '+timestamp+' '+shlex.quote(stage))
-        assert stat(stage)==(record['compressed_bytes'],record['mtime'])
-        assert stat(path)==before_stat and phone_sha(path)==record['original_sha256']
+        _require(stat(stage) == (record['compressed_bytes'], record['mtime']), 'Staged video stat mismatch')
+        _require(stat(path) == before_stat and phone_sha(path) == record['original_sha256'],
+                 'Original phone video changed before replacement')
         transaction['status']='stage_verified_replacing';save()
         shell('mv -f -- '+shlex.quote(stage)+' '+shlex.quote(path))
         transaction['status']='replaced_verifying';save()
-    assert phone_sha(path)==record['compressed_sha256']
-    assert stat(path)==(record['compressed_bytes'],record['mtime'])
+    _require(phone_sha(path) == record['compressed_sha256'], 'Replaced video hash mismatch')
+    _require(stat(path) == (record['compressed_bytes'], record['mtime']), 'Replaced video stat mismatch')
     transaction.update(phone_hash_verified=True,saved_bytes=record['original_bytes']-record['compressed_bytes'],media_index_updated=False,status='phone_file_verified_index_pending')
     save()
     def index_matches(row):
@@ -158,7 +174,7 @@ def _apply_locked(record, remove_temporary=True, resume_index=None):
     try:
         transaction['free_after_bytes']=int(shell('df -k /data',read_only=True).splitlines()[1].split()[3])*1024
         transaction.pop('free_after_measurement_error',None)
-    except Exception as error:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, PhoneUnavailableError, IndexError, ValueError) as error:
         transaction['free_after_bytes']=None
         detail=getattr(error,'stderr',b'') or b''
         if isinstance(detail,bytes):detail=detail.decode('utf-8',errors='replace')
@@ -167,17 +183,23 @@ def _apply_locked(record, remove_temporary=True, resume_index=None):
     # Keep the backup if indexing is unresolved. Byte-identical phone upload plus
     # full local decode and quality validation establishes the replacement data.
     if remove_temporary and transaction['media_index_updated']:
-        assert phone_sha(path)==record['compressed_sha256']
+        _require(phone_sha(path) == record['compressed_sha256'], 'Phone video hash changed before cleanup')
         allowed_originals=[ROOT/'outputs/phone-camera-compression-batch/originals',OUT/'temporary']
-        assert any(original.resolve().is_relative_to(folder.resolve()) for folder in allowed_originals)
-        assert compressed.resolve().is_relative_to((ROOT/'outputs').resolve())
+        _require(any(original.resolve().is_relative_to(folder.resolve()) for folder in allowed_originals),
+                 'Backup outside allowed cleanup directories')
+        _require(compressed.resolve().is_relative_to((ROOT/'outputs').resolve()),
+                 'Candidate outside outputs directory')
         if original.exists():
-            assert sha(original)==record['original_sha256']
+            # Detect a changed candidate before discarding the backup. Check it
+            # again at unlink because hashing the backup and saving can take time.
+            if candidate_present:
+                _require(sha(compressed) == record['compressed_sha256'], 'Candidate hash changed before cleanup')
+            _require(sha(original) == record['original_sha256'], 'Backup hash changed before cleanup')
             original.unlink()
         transaction['original_backup_deleted']=True
         save()
         if compressed.exists():
-            assert sha(compressed)==record['compressed_sha256']
+            _require(sha(compressed) == record['compressed_sha256'], 'Candidate hash changed before cleanup')
             compressed.unlink()
         transaction['compressed_pc_copy_deleted']=True
         transaction['status']='complete_temporary_copies_removed'
